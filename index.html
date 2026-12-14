@@ -603,6 +603,23 @@
               <option value="24">24 meses</option>
             </select>
             <div id="tx-msi-preview" style="font-size:.75rem;color:rgba(14,15,20,.6);margin-top:6px"></div>
+            <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:.82rem;font-weight:600;margin-top:12px;padding-top:10px;border-top:1px dashed rgba(14,15,20,.12)">
+              <input type="checkbox" id="tx-msi-shared" onchange="toggleMsiShared()" style="width:16px;height:16px;cursor:pointer">
+              <span>🤝 Compra compartida (otra persona me paga su parte)</span>
+            </label>
+            <div id="tx-msi-shared-container" style="display:none;margin-top:8px">
+              <div style="display:grid;grid-template-columns:1fr 90px;gap:8px">
+                <div>
+                  <div class="field-label" style="margin-bottom:4px">¿Con quién?</div>
+                  <input type="text" class="field-input" id="tx-msi-shared-quien" placeholder="Ej: Mi novia" oninput="updateMsiPreview()">
+                </div>
+                <div>
+                  <div class="field-label" style="margin-bottom:4px">Su parte %</div>
+                  <input type="number" class="field-input mono" id="tx-msi-shared-pct" value="50" min="1" max="99" oninput="updateMsiPreview()">
+                </div>
+              </div>
+              <div style="font-size:.72rem;color:rgba(14,15,20,.5);margin-top:6px">Se crea sola una deuda por cobrar con su parte, para que la vayas cobrando mes a mes.</div>
+            </div>
           </div>
         </div>
       </div>
@@ -1093,6 +1110,21 @@ function migrarClavesPresupuesto() {
   });
 }
 
+// Los pagos de tarjeta antiguos se guardaron como "ingreso". Los convierte a "pago".
+function migrarPagosTarjeta() {
+  (state.transactions || []).forEach(t => {
+    if(t.type === 'ingreso' && t.note === 'pago-tarjeta') {
+      t.type = 'pago';
+      t.note = '';
+      const d = t.desc || '';
+      if(d.includes('desde Efectivo')) t.paySource = 'efectivo';
+      else if(d.includes('desde Santander (cuenta)')) t.paySource = 'santander_cuenta';
+      else if(d.includes('desde Cajita TDC')) t.paySource = 'cajita_tdc';
+      else t.paySource = 'otro';
+    }
+  });
+}
+
 function snapshotPresupuesto() {
   // Siempre guarda bajo la clave año-mes actual
   const key = presupuestoKey(currentYear, state.currentMonth);
@@ -1159,9 +1191,9 @@ function getEffectiveEgresoInMonth(tx, year, monthIdx) {
     // Transacción normal: solo cuenta en su mes exacto
     return (d.getMonth() === monthIdx && d.getFullYear() === year) ? (tx.amount || 0) : 0;
   }
-  // Transacción MSI: cuenta la cuota en cada mes del periodo
+  // Transacción MSI: cuenta TU parte de la cuota en cada mes del periodo
   const months = tx.msi.months || 12;
-  const cuota  = tx.msi.cuota || (tx.amount / months);
+  const cuota  = msiCuotaPropia(tx);
   const startD = new Date((tx.msi.startDate || tx.date) + 'T12:00:00');
   // Target date = primer día del mes objetivo
   const target = new Date(year, monthIdx, 1);
@@ -1181,9 +1213,9 @@ function getEffectiveEgresoInRange(tx, fromStr, toStr) {
     if(toStr   && tx.date > toStr)   return 0;
     return tx.amount || 0;
   }
-  // MSI: sumar las cuotas de cada mes que caiga dentro del rango
+  // MSI: sumar TU parte de las cuotas de cada mes que caiga dentro del rango
   const months = tx.msi.months || 12;
-  const cuota  = tx.msi.cuota || (tx.amount / months);
+  const cuota  = msiCuotaPropia(tx);
   const startD = new Date((tx.msi.startDate || tx.date) + 'T12:00:00');
   let total = 0;
   for(let i = 0; i < months; i++) {
@@ -1431,6 +1463,10 @@ function openTxModal(txId) {
   if($('tx-is-msi')) $('tx-is-msi').checked = false;
   if($('tx-msi-months-container')) $('tx-msi-months-container').style.display = 'none';
   if($('tx-msi-months')) $('tx-msi-months').value = '12';
+  if($('tx-msi-shared')) $('tx-msi-shared').checked = false;
+  if($('tx-msi-shared-container')) $('tx-msi-shared-container').style.display = 'none';
+  if($('tx-msi-shared-quien')) $('tx-msi-shared-quien').value = '';
+  if($('tx-msi-shared-pct')) $('tx-msi-shared-pct').value = '50';
   if(txId) {
     const tx = state.transactions.find(t=>t.id===txId);
     $('tx-modal-title').textContent = 'Editar movimiento';
@@ -1445,6 +1481,12 @@ function openTxModal(txId) {
       $('tx-is-msi').checked = true;
       $('tx-msi-months').value = tx.msi.months || 12;
       $('tx-msi-months-container').style.display = 'block';
+      if(tx.msi.shared) {
+        $('tx-msi-shared').checked = true;
+        $('tx-msi-shared-container').style.display = 'block';
+        $('tx-msi-shared-quien').value = tx.msi.shared.quien || '';
+        $('tx-msi-shared-pct').value = tx.msi.shared.pct || 50;
+      }
       updateMsiPreview();
     }
   } else {
@@ -1487,7 +1529,59 @@ function updateMsiPreview() {
     return;
   }
   const cuota = amount / months;
-  $('tx-msi-preview').innerHTML = `Pago mensual: <b>${fmt(cuota)}</b> · Total: ${fmt(amount)} en ${months} meses`;
+  let html = `Pago mensual al banco: <b>${fmt(cuota)}</b> · Total: ${fmt(amount)} en ${months} meses`;
+  if($('tx-msi-shared') && $('tx-msi-shared').checked) {
+    const pct = Math.min(99, Math.max(1, parseFloat($('tx-msi-shared-pct').value) || 50));
+    const quien = $('tx-msi-shared-quien').value || 'la otra persona';
+    const suCuota = cuota * pct / 100;
+    html += `<br>Tu parte: <b>${fmt(cuota - suCuota)}</b>/mes · ${quien}: <b>${fmt(suCuota)}</b>/mes (${fmt(amount*pct/100)} en total)`;
+  }
+  $('tx-msi-preview').innerHTML = html;
+}
+
+function toggleMsiShared() {
+  const on = $('tx-msi-shared').checked;
+  $('tx-msi-shared-container').style.display = on ? 'block' : 'none';
+  updateMsiPreview();
+}
+
+// Cuota mensual que te corresponde a ti (descuenta la parte de quien comparte la compra)
+function msiCuotaTotal(tx) {
+  return tx.msi.cuota || (tx.amount / (tx.msi.months || 12));
+}
+function msiCuotaPropia(tx) {
+  const cuota = msiCuotaTotal(tx);
+  const pct = tx.msi.shared ? (parseFloat(tx.msi.shared.pct) || 0) : 0;
+  return cuota * (1 - pct / 100);
+}
+
+// Crea / actualiza / quita la deuda por cobrar ligada a una compra MSI compartida
+function syncSharedMsiDeuda(tx) {
+  if(!state.deudas) state.deudas = [];
+  const id = 'msi-' + tx.id;
+  const idx = state.deudas.findIndex(d => d.id === id);
+  const shared = tx.type === 'egreso' && tx.msi && tx.msi.shared;
+  if(shared) {
+    const pct    = parseFloat(tx.msi.shared.pct) || 50;
+    const months = tx.msi.months || 12;
+    const monto  = Math.round(tx.amount * pct) / 100;
+    const base = idx >= 0 ? state.deudas[idx] : { cobros: [], status: 'pendiente', nota: '' };
+    const d = Object.assign({}, base, {
+      id,
+      msiLink:     tx.id,
+      quien:       tx.msi.shared.quien || 'Sin nombre',
+      concepto:    `${tx.desc} · MSI compartido (${pct}%)`,
+      monto,
+      fecha:       tx.date,
+      vence:       base.vence || null,
+      cuotasTotal: months,
+      cuotaMonto:  Math.round(monto / months * 100) / 100,
+    });
+    d.status = deudaRestante(d) <= 0.01 ? 'liquidado' : 'pendiente';
+    if(idx >= 0) state.deudas[idx] = d; else state.deudas.unshift(d);
+  } else if(idx >= 0 && !(state.deudas[idx].cobros || []).length) {
+    state.deudas.splice(idx, 1);
+  }
 }
 
 function closeTxModal() { $('tx-modal').style.display='none'; }
@@ -1517,6 +1611,12 @@ function saveTx() {
       cuota:     amount / msiMonths,
       paid:      0,  // cuántos meses ya cayeron (se calcula en runtime)
     };
+    if($('tx-msi-shared') && $('tx-msi-shared').checked) {
+      tx.msi.shared = {
+        quien: $('tx-msi-shared-quien').value.trim() || 'Sin nombre',
+        pct:   Math.min(99, Math.max(1, parseFloat($('tx-msi-shared-pct').value) || 50)),
+      };
+    }
   }
 
   if(state.editingTxId) {
@@ -1528,6 +1628,7 @@ function saveTx() {
     state.transactions.unshift(tx);
   }
   applyTxToAccount(tx, false);
+  syncSharedMsiDeuda(tx);
 
   closeTxModal();
   renderAll();
@@ -1537,6 +1638,21 @@ function saveTx() {
 
 function applyTxToAccount(tx, reverse) {
   const sign = reverse ? -1 : 1;
+  if(tx.type === 'pago') {
+    // Pago de tarjeta: baja la deuda de la tarjeta y baja el saldo de donde salió el dinero.
+    // No es ingreso ni gasto: solo mueve dinero entre tus cuentas.
+    const card = state.cuentas.find(c => c.id === tx.account);
+    if(card) card.saldo -= sign * tx.amount;
+    const src = tx.paySource;
+    if(src === 'cajita_tdc') {
+      const caj = state.cajitas.find(c => c.isTDC) || state.cajitas.find(c => c.name === 'TDC');
+      if(caj) caj.saldo -= sign * tx.amount;
+    } else if(src && src !== 'otro') {
+      const cta = state.cuentas.find(c => c.id === src);
+      if(cta) cta.saldo -= sign * tx.amount;
+    }
+    return;
+  }
   const acct = state.cuentas.find(c => c.id === tx.account);
   if(!acct) return;
   if(acct.type === 'tdc') {
@@ -1554,6 +1670,10 @@ function deleteTx(id) {
   const tx = state.transactions.find(t=>t.id===id);
   if(tx) applyTxToAccount(tx, true);
   state.transactions = state.transactions.filter(t=>t.id!==id);
+  if(tx && tx.msi && tx.msi.shared) {
+    const dIdx = (state.deudas||[]).findIndex(d => d.id === 'msi-' + id);
+    if(dIdx >= 0 && !(state.deudas[dIdx].cobros || []).length) state.deudas.splice(dIdx, 1);
+  }
   renderAll();
   if(selectedCardId) renderCardDetail(selectedCardId);
 }
@@ -1570,7 +1690,7 @@ function renderTransactions() {
   const f = state.txFilter;
   if(f==='ingreso') txs = txs.filter(t=>t.type==='ingreso');
   else if(f==='egreso') txs = txs.filter(t=>t.type==='egreso');
-  else if(f!=='all') txs = txs.filter(t=>t.account===f);
+  else if(f!=='all') txs = txs.filter(t=>t.account===f || t.paySource===f);
 
   const p = state.presupuesto;
   const allCats = [...p.needs,...p.savings,...p.personal];
@@ -1588,9 +1708,11 @@ function renderTransactions() {
       <div><div class="tx-desc">${t.desc}</div>${t.note?`<div style="font-size:.72rem;color:rgba(14,15,20,.35)">${t.note}</div>`:''}</div>
       <div class="tx-card">${getAccName(t.account)}</div>
       <div class="tx-cat">${t.presCat ? getCatName(t.presCat) : '—'}</div>
-      <div class="tx-amount ${t.type==='ingreso'?'pos':'neg'}">${t.type==='ingreso'?'+':'−'}${fmt(t.amount)}</div>
+      ${t.type==='pago'
+        ? `<div class="tx-amount" style="color:var(--blue)" title="Pago de tarjeta: no cuenta como ingreso ni gasto">⇄ ${fmt(t.amount)}</div>`
+        : `<div class="tx-amount ${t.type==='ingreso'?'pos':'neg'}">${t.type==='ingreso'?'+':'−'}${fmt(t.amount)}</div>`}
       <div style="display:flex;gap:4px">
-        <button class="btn-ghost" onclick="openTxModal(${t.id})" title="Editar">✏️</button>
+        ${t.type==='pago' ? '' : `<button class="btn-ghost" onclick="openTxModal(${t.id})" title="Editar">✏️</button>`}
         <button class="btn-ghost" onclick="deleteTx(${t.id})" title="Eliminar">✕</button>
       </div>
     </div>`).join('');
@@ -1765,6 +1887,7 @@ function getMsiPendiente(cardId) {
   today.setHours(0,0,0,0);
   let pendiente = 0;
   let cuotasMensuales = 0;
+  let compartidoMensual = 0;
   (state.transactions||[]).forEach(t => {
     if(t.account !== cardId) return;
     if(!t.msi) return;
@@ -1777,9 +1900,12 @@ function getMsiPendiente(cardId) {
     const monthsElapsed = (today.getFullYear() - startDate.getFullYear()) * 12 + (today.getMonth() - startDate.getMonth());
     const cuotasRestantes = Math.max(0, months - Math.max(0, monthsElapsed));
     pendiente += cuota * cuotasRestantes;
-    if(cuotasRestantes > 0) cuotasMensuales += cuota;
+    if(cuotasRestantes > 0) {
+      cuotasMensuales += cuota;
+      if(t.msi.shared) compartidoMensual += cuota - msiCuotaPropia(t);
+    }
   });
-  return { pendiente, cuotasMensuales };
+  return { pendiente, cuotasMensuales, compartidoMensual };
 }
 
 function renderTarjetas() {
@@ -1890,7 +2016,8 @@ function renderCardDetail(id) {
             <div style="font-family:'JetBrains Mono',monospace;text-align:right;font-weight:700;color:var(--red);border-top:1px solid rgba(14,15,20,.1);padding-top:6px">${fmt(deudaReal)}</div>
           </div>
           <div style="font-size:.72rem;color:rgba(14,15,20,.5);margin-top:8px;border-top:1px dashed rgba(14,15,20,.1);padding-top:6px">
-            Cuota MSI que cae cada mes: <b style="color:var(--ink)">${fmt(msi.cuotasMensuales)}</b>
+            Cuota MSI que te cobra el banco cada mes: <b style="color:var(--ink)">${fmt(msi.cuotasMensuales)}</b>
+            ${msi.compartidoMensual > 0 ? `<br>De esa cuota, te pagan otras personas: <b style="color:var(--blue)">${fmt(msi.compartidoMensual)}</b> · tu parte: <b style="color:var(--ink)">${fmt(msi.cuotasMensuales - msi.compartidoMensual)}</b>` : ''}
           </div>
         </div>
       `;
@@ -1918,13 +2045,16 @@ function renderCardDetail(id) {
         const elapsed = (todayD.getFullYear() - sd.getFullYear()) * 12 + (todayD.getMonth() - sd.getMonth());
         const current = Math.min(t.msi.months, Math.max(1, elapsed + 1));
         msiBadge = `<div style="display:inline-block;background:var(--gold-lt);color:var(--gold);padding:1px 7px;border-radius:8px;font-size:.65rem;font-weight:700;margin-top:2px">MSI ${current}/${t.msi.months} · ${fmt(t.msi.cuota)}/mes</div>`;
+        if(t.msi.shared) msiBadge += ` <div style="display:inline-block;background:var(--blue-lt);color:var(--blue);padding:1px 7px;border-radius:8px;font-size:.65rem;font-weight:700;margin-top:2px">🤝 ${t.msi.shared.pct}% ${t.msi.shared.quien} · tu parte ${fmt(msiCuotaPropia(t))}/mes</div>`;
       }
       return `
       <div class="tx-row" style="grid-template-columns:70px 1fr 110px 100px 28px">
         <div class="tx-date">${t.date.slice(5)}</div>
         <div><div class="tx-desc">${t.desc}</div>${t.note?`<div style="font-size:.7rem;color:rgba(14,15,20,.3)">${t.note}</div>`:''}${msiBadge}</div>
         <div class="tx-cat">${t.presCat ? getCatName(t.presCat) : '—'}</div>
-        <div class="tx-amount ${t.type==='ingreso'?'pos':'neg'}" style="text-align:right">${t.type==='ingreso'?'+':'−'}${fmt(t.amount)}</div>
+        ${t.type==='pago'
+          ? `<div class="tx-amount pos" style="text-align:right" title="Pago a la tarjeta">Pago ${fmt(t.amount)}</div>`
+          : `<div class="tx-amount ${t.type==='ingreso'?'pos':'neg'}" style="text-align:right">${t.type==='ingreso'?'+':'−'}${fmt(t.amount)}</div>`}
         <button class="btn-ghost" onclick="deleteTx(${t.id})" title="Eliminar">✕</button>
       </div>`;
     }).join('');
@@ -2061,32 +2191,29 @@ function confirmPayCard() {
   const card = state.cuentas.find(x => x.id === selectedCardId);
   if(!card) return;
 
-  // Reduce card debt
-  card.saldo = Math.max(0, card.saldo - amount);
-
-  // Reduce source balance
   let sourceName = 'Otro';
   if(source === 'efectivo' || source === 'santander_cuenta') {
     const src = state.cuentas.find(x => x.id === source);
-    if(src) { src.saldo = src.saldo - amount; sourceName = src.name; }
+    if(src) sourceName = src.name;
   } else if(source === 'cajita_tdc') {
-    const cajTDC = state.cajitas.find(c => c.isTDC) || state.cajitas.find(c => c.name === 'TDC');
-    if(cajTDC) { cajTDC.saldo = Math.max(0, cajTDC.saldo - amount); sourceName = 'Cajita TDC'; }
+    sourceName = 'Cajita TDC';
   }
-  // "otro" doesn't affect any balance
 
-  // Register the payment as a positive movement on the card
-  const txId = nextId++;
-  state.transactions.unshift({
-    id: txId,
+  // Se registra como "pago" (transferencia): baja la deuda y el saldo de origen,
+  // pero NO cuenta como ingreso ni como gasto del mes.
+  const tx = {
+    id: ++nextId,
     date: payDate,
     desc: `Pago ${card.name} desde ${sourceName}`,
-    type: 'ingreso',
+    type: 'pago',
     amount: amount,
     account: card.id,
+    paySource: source,
     presCat: '',
-    note: 'pago-tarjeta',
-  });
+    note: '',
+  };
+  state.transactions.unshift(tx);
+  applyTxToAccount(tx, false);
 
   $('pay-card-modal').style.display = 'none';
   renderTarjetas();
@@ -2241,7 +2368,7 @@ function renderFlujo() {
     else if(t.type === 'egreso' && !t.msi) egPerWeek[w] += t.amount;
     else if(t.type === 'egreso' && t.msi) {
       // Compra MSI hecha este mes: contar solo la cuota (no el total) en la semana de la compra
-      const cuota = t.msi.cuota || (t.amount / (t.msi.months || 12));
+      const cuota = msiCuotaPropia(t);
       egPerWeek[w] += cuota;
     }
   });
@@ -2254,7 +2381,7 @@ function renderFlujo() {
     // Verificar si esta cuota cae en el mes actual
     const monthsElapsed = (currentYear - sd.getFullYear()) * 12 + (m - sd.getMonth());
     if(monthsElapsed <= 0 || monthsElapsed >= (t.msi.months || 12)) return;
-    const cuota = t.msi.cuota || (t.amount / (t.msi.months || 12));
+    const cuota = msiCuotaPropia(t);
     // Cae el día de corte (asumimos semana 1)
     egPerWeek[0] += cuota;
   });
@@ -2294,7 +2421,7 @@ function renderFlujo() {
   const egByDesc = {};
   txs.filter(t => t.type === 'egreso').forEach(t => {
     if(t.msi) {
-      const cuota = t.msi.cuota || (t.amount / (t.msi.months || 12));
+      const cuota = msiCuotaPropia(t);
       const key = (t.desc || 'Sin descripción') + ` [MSI ${t.msi.months}m · cuota]`;
       if(!egByDesc[key]) egByDesc[key] = [0,0,0,0];
       egByDesc[key][getWeek(t.date)] += cuota;
@@ -2311,7 +2438,7 @@ function renderFlujo() {
     if(sd.getMonth() === m && sd.getFullYear() === currentYear) return;
     const monthsElapsed = (currentYear - sd.getFullYear()) * 12 + (m - sd.getMonth());
     if(monthsElapsed <= 0 || monthsElapsed >= (t.msi.months || 12)) return;
-    const cuota = t.msi.cuota || (t.amount / (t.msi.months || 12));
+    const cuota = msiCuotaPropia(t);
     const current = monthsElapsed + 1;
     const key = (t.desc || 'Sin descripción') + ` [MSI ${current}/${t.msi.months}]`;
     if(!egByDesc[key]) egByDesc[key] = [0,0,0,0];
@@ -2434,9 +2561,41 @@ function openDeudaModal(idx) {
   $('deuda-modal').style.display = 'flex';
 }
 
+// Lo que falta por cobrar de una deuda (descuenta los cobros parciales)
+function deudaRestante(d) {
+  const cobrado = (d.cobros || []).reduce((a, c) => a + (c.monto || 0), 0);
+  return Math.max(0, (d.monto || 0) - cobrado);
+}
+
+// Suma o resta dinero a una cuenta o cajita destino
+function moverADestino(target, amount) {
+  if(!target || target === 'otro') return;
+  if(target.startsWith('cajita_')) {
+    const cajName = target.replace('cajita_', '');
+    const caj = state.cajitas.find(c => {
+      if(cajName === 'tdc') return c.isTDC || c.name === 'TDC';
+      return c.name.toLowerCase().replace(/\s+/g,'_') === cajName;
+    });
+    if(caj) caj.saldo += amount;
+  } else {
+    const cuenta = state.cuentas.find(c => c.id === target);
+    if(cuenta) cuenta.saldo += amount;
+  }
+}
+
+function deshacerUltimoCobro(idx) {
+  const d = state.deudas[idx];
+  if(!d || !(d.cobros || []).length) return;
+  const ultimo = d.cobros.pop();
+  moverADestino(ultimo.destino, -ultimo.monto);
+  d.status = deudaRestante(d) <= 0.01 ? 'liquidado' : 'pendiente';
+  renderDeudas(); renderDashboard(); renderTarjetas(); renderCajitas(); scheduleSync();
+}
+
 function saveDeuda() {
   const idx = parseInt($('deu-idx').value);
   const d = {
+    ...(idx >= 0 ? state.deudas[idx] : {}),
     quien:    $('deu-quien').value || 'Sin nombre',
     concepto: $('deu-concepto').value || 'Sin concepto',
     monto:    parseFloat($('deu-monto').value) || 0,
@@ -2485,7 +2644,14 @@ function openLiquidarDeudaModal(idx) {
     <div style="font-size:.85rem;font-weight:500;margin:2px 0">${d.concepto}</div>
     <div style="font-family:'DM Serif Display',serif;font-size:1.4rem;color:var(--green)">${fmt(d.monto)}</div>
   `;
-  $('liq-amount').value = d.monto;
+  if(d.msiLink) {
+    const hechas = (d.cobros || []).length;
+    const restante = deudaRestante(d);
+    $('liq-deuda-info').innerHTML += `<div style="font-size:.75rem;color:rgba(14,15,20,.55);margin-top:4px">Cuota ${Math.min(hechas+1, d.cuotasTotal)} de ${d.cuotasTotal} · falta ${fmt(restante)}</div>`;
+    $('liq-amount').value = Math.min(d.cuotaMonto || restante, restante).toFixed(2);
+  } else {
+    $('liq-amount').value = d.monto;
+  }
   $('liq-target').value = 'efectivo';
   $('liq-deuda-modal').style.display = 'flex';
 }
@@ -2498,18 +2664,20 @@ function confirmLiquidarDeuda() {
 
   if(amount <= 0) { alert('Ingresa un monto mayor a 0'); return; }
 
-  // Add amount to target
-  if(target.startsWith('cajita_')) {
-    const cajName = target.replace('cajita_', '');
-    const caj = state.cajitas.find(c => {
-      if(cajName === 'tdc') return c.isTDC || c.name === 'TDC';
-      return c.name.toLowerCase().replace(/\s+/g,'_') === cajName;
-    });
-    if(caj) caj.saldo += amount;
-  } else {
-    const cuenta = state.cuentas.find(c => c.id === target);
-    if(cuenta) cuenta.saldo += amount;
+  // Deuda de MSI compartido: se cobra por cuotas
+  if(d.msiLink) {
+    if(!d.cobros) d.cobros = [];
+    d.cobros.push({ fecha: new Date().toISOString().slice(0,10), monto: amount, destino: target });
+    moverADestino(target, amount);
+    d.status = deudaRestante(d) <= 0.01 ? 'liquidado' : 'pendiente';
+    $('liq-deuda-modal').style.display = 'none';
+    liquidarDeudaIdx = null;
+    renderDeudas(); renderDashboard(); renderTarjetas(); renderCajitas(); scheduleSync();
+    return;
   }
+
+  // Add amount to target
+  moverADestino(target, amount);
 
   d.status = 'liquidado';
   d.cobradoEn = target;
@@ -2566,7 +2734,7 @@ function renderDeudas() {
   const all       = state.deudas;
   const pendientes= all.filter(d => d.status === 'pendiente');
   const liquidadas= all.filter(d => d.status === 'liquidado');
-  const totalPend = pendientes.reduce((a,d) => a + d.monto, 0);
+  const totalPend = pendientes.reduce((a,d) => a + deudaRestante(d), 0);
 
   const el = $('deu-total');
   if(el) el.textContent = fmt(totalPend);
@@ -2643,13 +2811,29 @@ function renderDeudas() {
           ${venceLabel}
           ${d.nota?`<span style="font-size:.73rem;color:rgba(14,15,20,.4)">📌 ${d.nota}</span>`:''}
         </div>
+        ${d.msiLink ? (() => {
+          const hechas = (d.cobros || []).length;
+          const pctAv = d.monto > 0 ? Math.min(100, (d.monto - deudaRestante(d)) / d.monto * 100) : 0;
+          return `<div style="margin-top:8px">
+            <div style="display:flex;justify-content:space-between;font-size:.72rem;color:rgba(14,15,20,.55);margin-bottom:3px">
+              <span>💳 Cuotas cobradas: <b style="color:var(--ink)">${hechas} de ${d.cuotasTotal}</b> · ${fmt(d.cuotaMonto)}/mes</span>
+              <span>Falta: <b style="color:var(--blue)">${fmt(deudaRestante(d))}</b></span>
+            </div>
+            <div style="height:6px;background:var(--cream);border-radius:4px;overflow:hidden">
+              <div style="height:100%;width:${pctAv}%;background:var(--green)"></div>
+            </div>
+          </div>`;
+        })() : ''}
       </div>
       <div style="text-align:right;flex-shrink:0">
         <div style="font-family:'DM Serif Display',serif;font-size:1.3rem;color:${liquidado?'var(--green)':'var(--blue)'};${liquidado?'text-decoration:line-through;opacity:.6':''}">${fmt(d.monto)}</div>
         <div style="display:flex;gap:4px;margin-top:6px;justify-content:flex-end">
-          <button class="btn btn-outline btn-xs" onclick="toggleDeudaStatus(${realIdx})" title="${liquidado?'Marcar pendiente':'Marcar liquidada'}">
+          ${d.msiLink
+            ? `${!liquidado ? `<button class="btn btn-outline btn-xs" onclick="openLiquidarDeudaModal(${realIdx})" title="Registrar que te pagó una cuota">💰 Cobrar cuota</button>` : ''}
+               ${(d.cobros||[]).length ? `<button class="btn-ghost" onclick="deshacerUltimoCobro(${realIdx})" title="Deshacer el último cobro">↩️</button>` : ''}`
+            : `<button class="btn btn-outline btn-xs" onclick="toggleDeudaStatus(${realIdx})" title="${liquidado?'Marcar pendiente':'Marcar liquidada'}">
             ${liquidado?'↩️ Pendiente':'✅ Cobrada'}
-          </button>
+          </button>`}
           <button class="btn-ghost" onclick="openDeudaModal(${realIdx})" title="Editar">✏️</button>
           <button class="btn-ghost" onclick="deleteDeuda(${realIdx})" title="Eliminar">✕</button>
         </div>
@@ -2898,6 +3082,7 @@ function loadFromLocal() {
         presupuestosPorMes[key] = JSON.parse(JSON.stringify(state.presupuesto));
       }
     }
+    migrarPagosTarjeta();
     if(ok) {
       const maxId = Math.max(0, ...state.transactions.map(t => +t.id||0));
       nextId = Math.max(nextId, maxId + 1);
@@ -3015,6 +3200,7 @@ async function loadFromCloud() {
         presupuestosPorMes[key] = JSON.parse(JSON.stringify(state.presupuesto));
       }
     }
+    migrarPagosTarjeta();
     if(changed) {
       const maxId = Math.max(0, ...state.transactions.map(t => +t.id||0));
       nextId = Math.max(nextId, maxId + 1);
