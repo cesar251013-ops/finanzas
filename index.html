@@ -3045,6 +3045,7 @@ function saveToLocal() {
       ingresoEsperado: state.ingresoEsperado,
       saldoInicialMes: state.saldoInicialMes,
       saldosCuentas:   Object.fromEntries(state.cuentas.map(c => [c.id, c.saldo])),
+      _cloudVersion:   cloudVersion,
     }));
   } catch(e) { console.warn('localStorage save failed:', e.message); }
 }
@@ -3054,6 +3055,8 @@ function loadFromLocal() {
     const raw = localStorage.getItem(LS_KEY);
     if(!raw) return false;
     const r = JSON.parse(raw);
+    // Si la nube no respondió, recordamos en qué versión de la nube se basaban estos datos locales
+    if(cloudVersion === null && r._cloudVersion) cloudVersion = r._cloudVersion;
     let ok = false;
     if(r.transactions && r.transactions.length)       { state.transactions    = r.transactions;    ok = true; }
     if(r.presupuesto  && r.presupuesto.needs?.length) { state.presupuesto     = r.presupuesto;     ok = true; }
@@ -3103,6 +3106,7 @@ function setSyncStatus(status) {
     retrying: ['var(--gold)',    'Reintentando…'],
     ok:       ['var(--green)',   'Sincronizado ✓'],
     error:    ['var(--red)',     '⚠ Error · NO cierres la app'],
+    conflict: ['var(--red)',     '⚠ Datos viejos · toca aquí'],
     offline:  ['#aaa',           'Solo local'],
     loading:  ['var(--blue)',    'Cargando…'],
     local:    ['#6EC98F',        'Local ✓'],
@@ -3116,13 +3120,29 @@ function setSyncStatus(status) {
 
 // Legacy UI (kept for compat but Supabase is always on)
 function openSheetsConfig() {
-  alert('Esta app ahora usa Supabase (sincronización instantánea). No requiere configuración.');
+  if(syncBlocked) { mostrarConflicto(); return; }
+  revisarSiHayVersionNueva();
 }
 function saveSheetsConfig() {}
 
 // ── Supabase helpers ─────────────────────────────────────────────────────────
+// ── Control de versiones: evita que una pestaña con datos viejos sobrescriba ──
+// cloudVersion = updated_at de la versión de Supabase en la que se basan los datos de esta pestaña.
+let cloudVersion = null;
+let syncBlocked  = false;   // true cuando se detectó que otro dispositivo guardó algo más nuevo
+
+function conflictError() { const e = new Error('CONFLICT'); e.conflict = true; return e; }
+
+async function supaGetVersion() {
+  const url = `${SUPABASE_URL}/rest/v1/${SUPABASE_TABLE}?id=eq.${SUPABASE_ROW_ID}&select=updated_at`;
+  const res = await fetch(url, { cache: 'no-store', headers: { 'apikey': SUPABASE_KEY, 'Authorization': 'Bearer ' + SUPABASE_KEY } });
+  if(!res.ok) throw new Error('HTTP ' + res.status);
+  const rows = await res.json();
+  return rows.length > 0 ? rows[0].updated_at : null;
+}
+
 async function supaGet() {
-  const url = `${SUPABASE_URL}/rest/v1/${SUPABASE_TABLE}?id=eq.${SUPABASE_ROW_ID}&select=data`;
+  const url = `${SUPABASE_URL}/rest/v1/${SUPABASE_TABLE}?id=eq.${SUPABASE_ROW_ID}&select=data,updated_at`;
   const res = await fetch(url, {
     headers: {
       'apikey': SUPABASE_KEY,
@@ -3131,30 +3151,111 @@ async function supaGet() {
   });
   if(!res.ok) throw new Error('HTTP ' + res.status);
   const rows = await res.json();
+  cloudVersion = rows.length > 0 ? rows[0].updated_at : null;
   return rows.length > 0 ? rows[0].data : null;
 }
 
+// Guarda SOLO si la nube sigue en la versión que esta pestaña conoce.
+// Si otro dispositivo guardó algo más nuevo, no escribe nada y lanza un conflicto.
 async function supaUpsert(data) {
-  const url = `${SUPABASE_URL}/rest/v1/${SUPABASE_TABLE}`;
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'apikey': SUPABASE_KEY,
-      'Authorization': 'Bearer ' + SUPABASE_KEY,
-      'Content-Type': 'application/json',
-      'Prefer': 'resolution=merge-duplicates',
-    },
-    body: JSON.stringify({
-      id: SUPABASE_ROW_ID,
-      data: data,
-      updated_at: new Date().toISOString(),
-    }),
-  });
+  const headers = {
+    'apikey': SUPABASE_KEY,
+    'Authorization': 'Bearer ' + SUPABASE_KEY,
+    'Content-Type': 'application/json',
+    'Prefer': 'return=representation',
+  };
+  const newVersion = new Date().toISOString();
+  let res;
+  if(cloudVersion) {
+    const url = `${SUPABASE_URL}/rest/v1/${SUPABASE_TABLE}?id=eq.${SUPABASE_ROW_ID}&updated_at=eq.${encodeURIComponent(cloudVersion)}`;
+    res = await fetch(url, { method: 'PATCH', headers, body: JSON.stringify({ data, updated_at: newVersion }) });
+  } else {
+    // Esta pestaña nunca vio la fila en la nube: solo se permite crearla si no existe
+    const url = `${SUPABASE_URL}/rest/v1/${SUPABASE_TABLE}`;
+    res = await fetch(url, { method: 'POST', headers, body: JSON.stringify({ id: SUPABASE_ROW_ID, data, updated_at: newVersion }) });
+    if(res.status === 409) throw conflictError();
+  }
   if(!res.ok) {
     const txt = await res.text();
     throw new Error('HTTP ' + res.status + ': ' + txt);
   }
+  const rows = await res.json();
+  if(!rows.length) throw conflictError();   // la versión ya no coincide: alguien guardó antes
+  cloudVersion = rows[0].updated_at;
   return true;
+}
+
+// ── Aviso de conflicto ─────────────────────────────────────────────────────
+function descargarDatosDeEstaPestana() {
+  snapshotPresupuesto();
+  const blob = new Blob([JSON.stringify({
+    transactions: state.transactions, presupuesto: state.presupuesto, presupuestosPorMes,
+    cuentas: state.cuentas, cajitas: state.cajitas, deudas: state.deudas,
+    ingresoEsperado: state.ingresoEsperado, saldoInicialMes: state.saldoInicialMes,
+    saldosCuentas: Object.fromEntries(state.cuentas.map(c => [c.id, c.saldo])),
+  })], { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'cambios_pestana_' + new Date().toISOString().slice(0,16).replace(':','-') + '.json';
+  a.click();
+}
+
+function cargarVersionMasReciente() {
+  hasPendingChanges = false;
+  try { localStorage.removeItem(LS_KEY); } catch(e) {}
+  location.reload();
+}
+
+function mostrarConflicto() {
+  syncBlocked = true;
+  clearTimeout(syncTimeout);
+  setSyncStatus('conflict');
+  let m = document.getElementById('conflict-modal');
+  if(!m) {
+    m = document.createElement('div');
+    m.id = 'conflict-modal';
+    m.className = 'modal-overlay';
+    m.style.zIndex = '500';
+    m.innerHTML = `
+      <div class="modal-box" style="max-width:420px">
+        <div class="modal-title">⚠️ Hay datos más nuevos en otro dispositivo</div>
+        <div style="font-size:.86rem;line-height:1.5;color:rgba(14,15,20,.75);margin-bottom:14px">
+          Esta pestaña tenía datos viejos. Para no borrar lo que guardaste en otro dispositivo,
+          <b>no se subió nada a la nube</b>.<br><br>
+          Si en esta pestaña hiciste cambios que quieres conservar, primero descárgalos.
+        </div>
+        <div class="modal-actions" style="flex-direction:column;gap:8px">
+          <button class="btn btn-primary" style="width:100%" onclick="cargarVersionMasReciente()">🔄 Cargar los datos más recientes</button>
+          <button class="btn btn-outline" style="width:100%" onclick="descargarDatosDeEstaPestana()">⬇️ Descargar los cambios de esta pestaña</button>
+        </div>
+      </div>`;
+    document.body.appendChild(m);
+  }
+  m.style.display = 'flex';
+}
+
+// Revisa si otro dispositivo guardó algo más nuevo. Si esta pestaña no tiene cambios
+// pendientes, se actualiza sola; si los tiene, avisa en vez de sobrescribir.
+let checandoNube = false;
+async function revisarSiHayVersionNueva() {
+  if(!initialLoadDone || isSyncing || syncBlocked || checandoNube) return;
+  checandoNube = true;
+  try {
+    const remota = await supaGetVersion();
+    if(remota && remota !== cloudVersion) {
+      if(hasPendingChanges) {
+        mostrarConflicto();
+      } else {
+        await loadFromCloud();
+        renderAll();
+        saveToLocal();
+      }
+    }
+  } catch(e) {
+    // Sin conexión: no pasa nada, se revisa la próxima vez
+  } finally {
+    checandoNube = false;
+  }
 }
 
 // ── Load from cloud ───────────────────────────────────────────────────────────
@@ -3208,6 +3309,8 @@ async function loadFromCloud() {
       renderAll();
     }
     initialLoadDone = true;
+    lastPushedHash = JSON.stringify(buildSyncPayload());
+    hasPendingChanges = false;
     setSyncStatus('ok');
   } catch(e) {
     console.error('Supabase load failed:', e.message);
@@ -3220,23 +3323,27 @@ async function loadFromCloud() {
 let pushRetryCount = 0;
 let hasPendingChanges = false;  // true = hay cambios en localStorage que aún no suben a Supabase
 
+function buildSyncPayload() {
+  snapshotPresupuesto();
+  return {
+    transactions:    state.transactions.map(t => ({...t, presCat: t.presCat ?? '', note: t.note ?? '', date: t.date || ''})),
+    presupuesto:     state.presupuesto,
+    presupuestosPorMes: presupuestosPorMes,
+    cuentas:         state.cuentas,
+    cajitas:         state.cajitas,
+    deudas:          (state.deudas||[]).map(d => ({...d, vence: d.vence ?? '', nota: d.nota ?? ''})),
+    ingresoEsperado: state.ingresoEsperado,
+    saldoInicialMes: state.saldoInicialMes,
+    saldosCuentas:   Object.fromEntries(state.cuentas.map(c => [c.id, c.saldo])),
+  };
+}
+
 async function pushToCloud(isRetry) {
-  if(isSyncing) return;
+  if(isSyncing || syncBlocked) return;
   isSyncing = true;
   setSyncStatus('saving');
   try {
-    snapshotPresupuesto();
-    const payload = {
-      transactions:    state.transactions.map(t => ({...t, presCat: t.presCat ?? '', note: t.note ?? '', date: t.date || ''})),
-      presupuesto:     state.presupuesto,
-      presupuestosPorMes: presupuestosPorMes,
-      cuentas:         state.cuentas,
-      cajitas:         state.cajitas,
-      deudas:          (state.deudas||[]).map(d => ({...d, vence: d.vence ?? '', nota: d.nota ?? ''})),
-      ingresoEsperado: state.ingresoEsperado,
-      saldoInicialMes: state.saldoInicialMes,
-      saldosCuentas:   Object.fromEntries(state.cuentas.map(c => [c.id, c.saldo])),
-    };
+    const payload = buildSyncPayload();
     const payloadStr = JSON.stringify(payload);
     if(payloadStr === lastPushedHash) {
       isSyncing = false;
@@ -3251,8 +3358,13 @@ async function pushToCloud(isRetry) {
     pushRetryCount = 0;
     setSyncStatus('ok');
   } catch(e) {
-    console.error('Supabase push failed:', e.message);
     hasPendingChanges = true;
+    if(e.conflict) {
+      isSyncing = false;
+      mostrarConflicto();
+      return;
+    }
+    console.error('Supabase push failed:', e.message);
     // Reintentar hasta 3 veces con delay exponencial
     if(pushRetryCount < 3) {
       pushRetryCount++;
@@ -3275,6 +3387,7 @@ function scheduleSync() {
   if(!initialLoadDone) return;
   saveToLocal();
   hasPendingChanges = true;  // Marcamos que hay cambios pendientes
+  if(syncBlocked) { setSyncStatus('conflict'); return; }
   setSyncStatus('pending');  // Muestra "Guardando..." hasta que Supabase confirme
   clearTimeout(syncTimeout);
   syncTimeout = setTimeout(() => pushToCloud(false), 1500);
@@ -3290,12 +3403,19 @@ window.addEventListener('beforeunload', function(e) {
 });
 
 // ── Verificar sincronización pendiente cuando la ventana vuelve a tener foco ─
-window.addEventListener('focus', function() {
-  if(hasPendingChanges && !isSyncing && initialLoadDone) {
-    // Reintentar push si hay cambios pendientes
+window.addEventListener('focus', async function() {
+  await revisarSiHayVersionNueva();
+  if(hasPendingChanges && !isSyncing && initialLoadDone && !syncBlocked) {
     pushToCloud(false);
   }
 });
+document.addEventListener('visibilitychange', function() {
+  if(document.visibilityState === 'visible') revisarSiHayVersionNueva();
+});
+// Mientras la app está a la vista, revisa cada minuto si otro dispositivo guardó algo
+setInterval(function() {
+  if(document.visibilityState === 'visible') revisarSiHayVersionNueva();
+}, 60000);
 
 // ── Cuando el navegador recupera conexión, reintentar ────────────────────────
 window.addEventListener('online', function() {
