@@ -603,23 +603,21 @@
               <option value="24">24 meses</option>
             </select>
             <div id="tx-msi-preview" style="font-size:.75rem;color:rgba(14,15,20,.6);margin-top:6px"></div>
-            <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:.82rem;font-weight:600;margin-top:12px;padding-top:10px;border-top:1px dashed rgba(14,15,20,.12)">
-              <input type="checkbox" id="tx-msi-shared" onchange="toggleMsiShared()" style="width:16px;height:16px;cursor:pointer">
-              <span>🤝 Compra compartida (otra persona me paga su parte)</span>
-            </label>
-            <div id="tx-msi-shared-container" style="display:none;margin-top:8px">
-              <div style="display:grid;grid-template-columns:1fr 90px;gap:8px">
-                <div>
-                  <div class="field-label" style="margin-bottom:4px">¿Con quién?</div>
-                  <input type="text" class="field-input" id="tx-msi-shared-quien" placeholder="Ej: Mi novia" oninput="updateMsiPreview()">
-                </div>
-                <div>
-                  <div class="field-label" style="margin-bottom:4px">Su parte %</div>
-                  <input type="number" class="field-input mono" id="tx-msi-shared-pct" value="50" min="1" max="99" oninput="updateMsiPreview()">
-                </div>
-              </div>
-              <div style="font-size:.72rem;color:rgba(14,15,20,.5);margin-top:6px">Se crea sola una deuda por cobrar con su parte, para que la vayas cobrando mes a mes.</div>
-            </div>
+          </div>
+        </div>
+      </div>
+      <div class="field-group" id="tx-split-group" style="display:none">
+        <div style="background:var(--cream);border-radius:8px;padding:10px 12px">
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:.85rem;font-weight:600">
+            <input type="checkbox" id="tx-is-split" onchange="toggleSplit()" style="width:16px;height:16px;cursor:pointer">
+            <span>🤝 Dividir el gasto con otras personas</span>
+          </label>
+          <div id="tx-split-container" style="display:none;margin-top:10px">
+            <div class="field-label" style="margin-bottom:4px">¿Con quién lo divides? (tú ya cuentas)</div>
+            <div id="tx-split-people"></div>
+            <button type="button" class="btn btn-outline btn-xs" style="margin-top:6px" onclick="addSplitPerson('')">＋ Agregar persona</button>
+            <div id="tx-split-preview" style="font-size:.75rem;color:rgba(14,15,20,.65);margin-top:8px"></div>
+            <div style="font-size:.72rem;color:rgba(14,15,20,.5);margin-top:4px">A cada persona se le crea sola una deuda por cobrar con su parte.</div>
           </div>
         </div>
       </div>
@@ -1111,7 +1109,20 @@ function migrarClavesPresupuesto() {
 }
 
 // Los pagos de tarjeta antiguos se guardaron como "ingreso". Los convierte a "pago".
+function migrarDivisiones() {
+  (state.transactions || []).forEach(t => {
+    if(t.msi && t.msi.shared) {
+      const quien = t.msi.shared.quien || 'Sin nombre';
+      t.split = { personas: [quien] };
+      delete t.msi.shared;
+      const viejo = (state.deudas || []).find(d => d.id === 'msi-' + t.id);
+      if(viejo) { viejo.id = 'split-' + t.id + '-0'; viejo.splitLink = t.id; }
+    }
+  });
+}
+
 function migrarPagosTarjeta() {
+  migrarDivisiones();
   (state.transactions || []).forEach(t => {
     if(t.type === 'ingreso' && t.note === 'pago-tarjeta') {
       t.type = 'pago';
@@ -1189,7 +1200,7 @@ function getEffectiveEgresoInMonth(tx, year, monthIdx) {
   if(isNaN(d)) return 0;
   if(!tx.msi) {
     // Transacción normal: solo cuenta en su mes exacto
-    return (d.getMonth() === monthIdx && d.getFullYear() === year) ? (tx.amount || 0) : 0;
+    return (d.getMonth() === monthIdx && d.getFullYear() === year) ? montoPropio(tx) : 0;
   }
   // Transacción MSI: cuenta TU parte de la cuota en cada mes del periodo
   const months = tx.msi.months || 12;
@@ -1211,7 +1222,7 @@ function getEffectiveEgresoInRange(tx, fromStr, toStr) {
     // Normal: solo si la fecha cae dentro del rango
     if(fromStr && tx.date < fromStr) return 0;
     if(toStr   && tx.date > toStr)   return 0;
-    return tx.amount || 0;
+    return montoPropio(tx);
   }
   // MSI: sumar TU parte de las cuotas de cada mes que caiga dentro del rango
   const months = tx.msi.months || 12;
@@ -1447,6 +1458,7 @@ function setTxType(type) {
   $('btn-egreso').className  = 'type-btn' + (type==='egreso'?' active egreso':'');
   $('pres-cat-group').style.display = type==='egreso' ? 'flex' : 'none';
   updateMsiFieldVisibility();
+  updateSplitVisibility();
 }
 
 function buildPresCategories() {
@@ -1463,10 +1475,9 @@ function openTxModal(txId) {
   if($('tx-is-msi')) $('tx-is-msi').checked = false;
   if($('tx-msi-months-container')) $('tx-msi-months-container').style.display = 'none';
   if($('tx-msi-months')) $('tx-msi-months').value = '12';
-  if($('tx-msi-shared')) $('tx-msi-shared').checked = false;
-  if($('tx-msi-shared-container')) $('tx-msi-shared-container').style.display = 'none';
-  if($('tx-msi-shared-quien')) $('tx-msi-shared-quien').value = '';
-  if($('tx-msi-shared-pct')) $('tx-msi-shared-pct').value = '50';
+  $('tx-is-split').checked = false;
+  $('tx-split-container').style.display = 'none';
+  renderSplitPeople([]);
   if(txId) {
     const tx = state.transactions.find(t=>t.id===txId);
     $('tx-modal-title').textContent = 'Editar movimiento';
@@ -1477,16 +1488,15 @@ function openTxModal(txId) {
     $('tx-date').value   = tx.date;
     $('tx-note').value   = tx.note||'';
     $('tx-pres-cat').value = tx.presCat||'';
+    if(tx.split && (tx.split.personas||[]).length) {
+      $('tx-is-split').checked = true;
+      $('tx-split-container').style.display = 'block';
+      renderSplitPeople(tx.split.personas);
+    }
     if(tx.msi && $('tx-is-msi')) {
       $('tx-is-msi').checked = true;
       $('tx-msi-months').value = tx.msi.months || 12;
       $('tx-msi-months-container').style.display = 'block';
-      if(tx.msi.shared) {
-        $('tx-msi-shared').checked = true;
-        $('tx-msi-shared-container').style.display = 'block';
-        $('tx-msi-shared-quien').value = tx.msi.shared.quien || '';
-        $('tx-msi-shared-pct').value = tx.msi.shared.pct || 50;
-      }
       updateMsiPreview();
     }
   } else {
@@ -1530,19 +1540,81 @@ function updateMsiPreview() {
   }
   const cuota = amount / months;
   let html = `Pago mensual al banco: <b>${fmt(cuota)}</b> · Total: ${fmt(amount)} en ${months} meses`;
-  if($('tx-msi-shared') && $('tx-msi-shared').checked) {
-    const pct = Math.min(99, Math.max(1, parseFloat($('tx-msi-shared-pct').value) || 50));
-    const quien = $('tx-msi-shared-quien').value || 'la otra persona';
-    const suCuota = cuota * pct / 100;
-    html += `<br>Tu parte: <b>${fmt(cuota - suCuota)}</b>/mes · ${quien}: <b>${fmt(suCuota)}</b>/mes (${fmt(amount*pct/100)} en total)`;
-  }
   $('tx-msi-preview').innerHTML = html;
+  updateSplitPreview();
 }
 
-function toggleMsiShared() {
-  const on = $('tx-msi-shared').checked;
-  $('tx-msi-shared-container').style.display = on ? 'block' : 'none';
-  updateMsiPreview();
+// ── Dividir un gasto entre varias personas ─────────────────────────────────
+function escAttr(s) { return String(s||'').replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;'); }
+
+function getSplitPeople() {
+  return [...document.querySelectorAll('#tx-split-people .split-name')]
+    .map(i => i.value.trim()).filter(Boolean);
+}
+
+function renderSplitPeople(names) {
+  const list = (names && names.length) ? names : [''];
+  $('tx-split-people').innerHTML = list.map((n, i) => `
+    <div style="display:flex;gap:6px;margin-top:4px">
+      <input type="text" class="field-input split-name" value="${escAttr(n)}" placeholder="Nombre de la persona" oninput="updateSplitPreview()">
+      <button type="button" class="btn-ghost" onclick="removeSplitPerson(${i})" title="Quitar">✕</button>
+    </div>`).join('');
+  updateSplitPreview();
+}
+
+function addSplitPerson(name) {
+  const actuales = [...document.querySelectorAll('#tx-split-people .split-name')].map(i => i.value);
+  actuales.push(name || '');
+  renderSplitPeople(actuales);
+  const inputs = document.querySelectorAll('#tx-split-people .split-name');
+  if(inputs.length) inputs[inputs.length-1].focus();
+}
+
+function removeSplitPerson(i) {
+  const actuales = [...document.querySelectorAll('#tx-split-people .split-name')].map(x => x.value);
+  actuales.splice(i, 1);
+  renderSplitPeople(actuales);
+}
+
+function toggleSplit() {
+  const on = $('tx-is-split').checked;
+  $('tx-split-container').style.display = on ? 'block' : 'none';
+  if(on && !document.querySelectorAll('#tx-split-people .split-name').length) renderSplitPeople([]);
+  updateSplitPreview();
+}
+
+function updateSplitVisibility() {
+  const g = $('tx-split-group');
+  if(!g) return;
+  const esEgreso = txTypeActive === 'egreso';
+  g.style.display = esEgreso ? 'block' : 'none';
+  if(!esEgreso) { $('tx-is-split').checked = false; $('tx-split-container').style.display = 'none'; }
+}
+
+function updateSplitPreview() {
+  const el = $('tx-split-preview');
+  if(!el) return;
+  const amount = parseFloat($('tx-amount').value) || 0;
+  const personas = getSplitPeople();
+  if(!$('tx-is-split').checked || amount <= 0 || !personas.length) { el.innerHTML = ''; return; }
+  const n = personas.length + 1;
+  const parte = amount / n;
+  const esMsi = $('tx-is-msi') && $('tx-is-msi').checked && $('tx-msi-group').style.display !== 'none';
+  let html = `Entre <b>${n} personas</b>: te toca <b>${fmt(parte)}</b> y cada quien te debe <b>${fmt(parte)}</b>`;
+  if(esMsi) {
+    const months = parseInt($('tx-msi-months').value) || 12;
+    html += `<br>Al mes: tu parte <b>${fmt(parte/months)}</b> · cada quien te paga <b>${fmt(parte/months)}</b>`;
+  }
+  el.innerHTML = html;
+}
+
+// Cuántas personas pagan este gasto (tú + con quienes lo dividiste)
+function txParticipantes(tx) {
+  return 1 + ((tx.split && tx.split.personas) ? tx.split.personas.length : 0);
+}
+// Lo que te toca a ti de un gasto normal
+function montoPropio(tx) {
+  return (tx.amount || 0) / txParticipantes(tx);
 }
 
 // Cuota mensual que te corresponde a ti (descuenta la parte de quien comparte la compra)
@@ -1550,38 +1622,44 @@ function msiCuotaTotal(tx) {
   return tx.msi.cuota || (tx.amount / (tx.msi.months || 12));
 }
 function msiCuotaPropia(tx) {
-  const cuota = msiCuotaTotal(tx);
-  const pct = tx.msi.shared ? (parseFloat(tx.msi.shared.pct) || 0) : 0;
-  return cuota * (1 - pct / 100);
+  return msiCuotaTotal(tx) / txParticipantes(tx);
 }
 
-// Crea / actualiza / quita la deuda por cobrar ligada a una compra MSI compartida
-function syncSharedMsiDeuda(tx) {
+// Crea / actualiza / quita las deudas por cobrar de un gasto dividido (una por persona)
+function syncSplitDeudas(tx) {
   if(!state.deudas) state.deudas = [];
-  const id = 'msi-' + tx.id;
-  const idx = state.deudas.findIndex(d => d.id === id);
-  const shared = tx.type === 'egreso' && tx.msi && tx.msi.shared;
-  if(shared) {
-    const pct    = parseFloat(tx.msi.shared.pct) || 50;
-    const months = tx.msi.months || 12;
-    const monto  = Math.round(tx.amount * pct) / 100;
-    const base = idx >= 0 ? state.deudas[idx] : { cobros: [], status: 'pendiente', nota: '' };
+  const prefijo = 'split-' + tx.id + '-';
+  const personas = (tx.type === 'egreso' && tx.split) ? (tx.split.personas || []) : [];
+  const n = personas.length + 1;
+  const parte = Math.round((tx.amount || 0) / n * 100) / 100;
+  personas.forEach((quien, i) => {
+    const id = prefijo + i;
+    const idx = state.deudas.findIndex(d => d.id === id);
+    const base = idx >= 0 ? state.deudas[idx] : { status: 'pendiente', nota: '', vence: null };
     const d = Object.assign({}, base, {
-      id,
-      msiLink:     tx.id,
-      quien:       tx.msi.shared.quien || 'Sin nombre',
-      concepto:    `${tx.desc} · MSI compartido (${pct}%)`,
-      monto,
-      fecha:       tx.date,
-      vence:       base.vence || null,
-      cuotasTotal: months,
-      cuotaMonto:  Math.round(monto / months * 100) / 100,
+      id, splitLink: tx.id, quien,
+      concepto: `${tx.desc} · dividido entre ${n}`,
+      monto: parte, fecha: tx.date,
     });
-    d.status = deudaRestante(d) <= 0.01 ? 'liquidado' : 'pendiente';
+    if(tx.msi) {
+      const months = tx.msi.months || 12;
+      d.msiLink = tx.id;
+      d.cuotasTotal = months;
+      d.cuotaMonto = Math.round(parte / months * 100) / 100;
+      if(!d.cobros) d.cobros = [];
+      d.status = deudaRestante(d) <= 0.01 ? 'liquidado' : 'pendiente';
+    } else if(!(d.cobros || []).length) {
+      delete d.msiLink; delete d.cuotasTotal; delete d.cuotaMonto; delete d.cobros;
+    }
     if(idx >= 0) state.deudas[idx] = d; else state.deudas.unshift(d);
-  } else if(idx >= 0 && !(state.deudas[idx].cobros || []).length) {
-    state.deudas.splice(idx, 1);
-  }
+  });
+  // Quitar deudas de personas que ya no están (solo si no les has cobrado nada)
+  state.deudas = state.deudas.filter(d => {
+    if(!d.id || !d.id.startsWith(prefijo)) return true;
+    const i = parseInt(d.id.slice(prefijo.length));
+    if(i < personas.length) return true;
+    return (d.cobros || []).length > 0 || d.status === 'liquidado';
+  });
 }
 
 function closeTxModal() { $('tx-modal').style.display='none'; }
@@ -1611,12 +1689,10 @@ function saveTx() {
       cuota:     amount / msiMonths,
       paid:      0,  // cuántos meses ya cayeron (se calcula en runtime)
     };
-    if($('tx-msi-shared') && $('tx-msi-shared').checked) {
-      tx.msi.shared = {
-        quien: $('tx-msi-shared-quien').value.trim() || 'Sin nombre',
-        pct:   Math.min(99, Math.max(1, parseFloat($('tx-msi-shared-pct').value) || 50)),
-      };
-    }
+  }
+  if(type === 'egreso' && $('tx-is-split').checked) {
+    const personas = getSplitPeople();
+    if(personas.length) tx.split = { personas };
   }
 
   if(state.editingTxId) {
@@ -1628,7 +1704,7 @@ function saveTx() {
     state.transactions.unshift(tx);
   }
   applyTxToAccount(tx, false);
-  syncSharedMsiDeuda(tx);
+  syncSplitDeudas(tx);
 
   closeTxModal();
   renderAll();
@@ -1670,9 +1746,10 @@ function deleteTx(id) {
   const tx = state.transactions.find(t=>t.id===id);
   if(tx) applyTxToAccount(tx, true);
   state.transactions = state.transactions.filter(t=>t.id!==id);
-  if(tx && tx.msi && tx.msi.shared) {
-    const dIdx = (state.deudas||[]).findIndex(d => d.id === 'msi-' + id);
-    if(dIdx >= 0 && !(state.deudas[dIdx].cobros || []).length) state.deudas.splice(dIdx, 1);
+  if(tx && tx.split) {
+    const prefijo = 'split-' + id + '-';
+    state.deudas = (state.deudas||[]).filter(d =>
+      !(d.id && d.id.startsWith(prefijo)) || (d.cobros || []).length > 0 || d.status === 'liquidado');
   }
   renderAll();
   if(selectedCardId) renderCardDetail(selectedCardId);
@@ -1705,7 +1782,7 @@ function renderTransactions() {
     : txs.map(t => `
     <div class="tx-row">
       <div class="tx-date">${t.date.slice(5)}</div>
-      <div><div class="tx-desc">${t.desc}</div>${t.note?`<div style="font-size:.72rem;color:rgba(14,15,20,.35)">${t.note}</div>`:''}</div>
+      <div><div class="tx-desc">${t.desc}</div>${t.note?`<div style="font-size:.72rem;color:rgba(14,15,20,.35)">${t.note}</div>`:''}${t.split?`<div style="display:inline-block;background:var(--blue-lt);color:var(--blue);padding:1px 7px;border-radius:8px;font-size:.65rem;font-weight:700;margin-top:2px">🤝 Entre ${txParticipantes(t)} · tu parte ${fmt(montoPropio(t))}</div>`:''}</div>
       <div class="tx-card">${getAccName(t.account)}</div>
       <div class="tx-cat">${t.presCat ? getCatName(t.presCat) : '—'}</div>
       ${t.type==='pago'
@@ -1902,7 +1979,7 @@ function getMsiPendiente(cardId) {
     pendiente += cuota * cuotasRestantes;
     if(cuotasRestantes > 0) {
       cuotasMensuales += cuota;
-      if(t.msi.shared) compartidoMensual += cuota - msiCuotaPropia(t);
+      if(t.split) compartidoMensual += cuota - msiCuotaPropia(t);
     }
   });
   return { pendiente, cuotasMensuales, compartidoMensual };
@@ -2045,7 +2122,7 @@ function renderCardDetail(id) {
         const elapsed = (todayD.getFullYear() - sd.getFullYear()) * 12 + (todayD.getMonth() - sd.getMonth());
         const current = Math.min(t.msi.months, Math.max(1, elapsed + 1));
         msiBadge = `<div style="display:inline-block;background:var(--gold-lt);color:var(--gold);padding:1px 7px;border-radius:8px;font-size:.65rem;font-weight:700;margin-top:2px">MSI ${current}/${t.msi.months} · ${fmt(t.msi.cuota)}/mes</div>`;
-        if(t.msi.shared) msiBadge += ` <div style="display:inline-block;background:var(--blue-lt);color:var(--blue);padding:1px 7px;border-radius:8px;font-size:.65rem;font-weight:700;margin-top:2px">🤝 ${t.msi.shared.pct}% ${t.msi.shared.quien} · tu parte ${fmt(msiCuotaPropia(t))}/mes</div>`;
+        if(t.split) msiBadge += ` <div style="display:inline-block;background:var(--blue-lt);color:var(--blue);padding:1px 7px;border-radius:8px;font-size:.65rem;font-weight:700;margin-top:2px">🤝 Entre ${txParticipantes(t)} · tu parte ${fmt(msiCuotaPropia(t))}/mes</div>`;
       }
       return `
       <div class="tx-row" style="grid-template-columns:70px 1fr 110px 100px 28px">
@@ -2365,7 +2442,7 @@ function renderFlujo() {
   txs.forEach(t => {
     const w = getWeek(t.date);
     if(t.type === 'ingreso') ingPerWeek[w] += t.amount;
-    else if(t.type === 'egreso' && !t.msi) egPerWeek[w] += t.amount;
+    else if(t.type === 'egreso' && !t.msi) egPerWeek[w] += montoPropio(t);
     else if(t.type === 'egreso' && t.msi) {
       // Compra MSI hecha este mes: contar solo la cuota (no el total) en la semana de la compra
       const cuota = msiCuotaPropia(t);
@@ -2428,7 +2505,7 @@ function renderFlujo() {
     } else {
       const key = t.desc || 'Sin descripción';
       if(!egByDesc[key]) egByDesc[key] = [0,0,0,0];
-      egByDesc[key][getWeek(t.date)] += t.amount;
+      egByDesc[key][getWeek(t.date)] += montoPropio(t);
     }
   });
   // Agregar cuotas MSI de meses anteriores
